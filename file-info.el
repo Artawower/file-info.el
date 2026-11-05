@@ -32,6 +32,11 @@
 (require 'hydra)
 (require 'browse-at-remote)
 
+(defvar lsp-proxy--connection)
+(declare-function lsp-proxy--connection-alivep "ext:lsp-proxy-core")
+(declare-function lsp-proxy--build-params "ext:lsp-proxy-utils")
+(declare-function jsonrpc-request "jsonrpc")
+
 (defcustom file-info-min-properties-length 26
   "Minimal length of properties."
   :group 'file-info
@@ -562,8 +567,9 @@ Otherwise return `buffer-file-name'."
         x))
      (cdr items)))))
 
-(defun file-info--get-pretty-information ()
-  "Get pretty information about file."
+(defun file-info--get-pretty-information (&optional handler-values)
+  "Get pretty information about file.
+When HANDLER-VALUES is a hash table, record raw handler results in it."
   (file-info--prepare-data)
   (concat
    "\n\n"
@@ -592,6 +598,9 @@ Otherwise return `buffer-file-name'."
                   raw-handler-value file-info-max-value-length))
                 (t
                  raw-handler-value))))
+
+         (when handler-values
+           (puthash file-info-handler raw-handler-value handler-values))
 
          (when (and (not cached-value) cache-p)
            (add-to-list 'file-info--cache (cons name raw-handler-value)))
@@ -623,17 +632,20 @@ Otherwise return `buffer-file-name'."
     (unless file-info--git-p
       (setq file-info--git-p (vc-git-root f)))))
 
-(defun file-info--get-hydra-bindings ()
-  "Get hydra bindings."
+(defun file-info--get-hydra-bindings (&optional handler-values)
+  "Get hydra bindings.
+When HANDLER-VALUES is non-nil, reuse its raw results, including nil."
   (let ((binding-functions '()))
     (dolist (file-info-handler file-info-handlers)
       (when-let* ((bind (plist-get file-info-handler :bind))
                   (name (plist-get file-info-handler :name))
                   (copy-raw-val
-                   (or (cdr-safe (assoc name file-info--cache))
-                       (condition-case-unless-debug nil
-                           (eval (plist-get file-info-handler :handler))
-                         (t nil))))
+                   (if handler-values
+                       (gethash file-info-handler handler-values)
+                     (or (cdr-safe (assoc name file-info--cache))
+                         (condition-case-unless-debug nil
+                             (eval (plist-get file-info-handler :handler))
+                           (t nil)))))
                   (copy-val
                    (if (listp copy-raw-val)
                        (string-join copy-raw-val)
@@ -658,6 +670,24 @@ Otherwise return `buffer-file-name'."
                     (lsp--workspace-print server))
                   (lsp-workspaces))
                  ", "))
+   ((and (bound-and-true-p lsp-proxy-mode)
+         (buffer-file-name)
+         (fboundp 'lsp-proxy--connection-alivep)
+         (fboundp 'lsp-proxy--build-params)
+         (fboundp 'jsonrpc-request))
+    ;; Avoid request wrappers: they may start the proxy or open documents.
+    (condition-case nil
+        (when (lsp-proxy--connection-alivep)
+          (let* ((workspace (jsonrpc-request
+                             lsp-proxy--connection
+                             'emacs/getWorkspaceInfo
+                             (lsp-proxy--build-params nil)
+                             :timeout 0.2))
+                 (servers (plist-get workspace :languageServers)))
+            (unless (seq-empty-p servers)
+              (mapconcat (lambda (server) (plist-get server :name))
+                         servers ", "))))
+      (error nil)))
    ((and (fboundp 'eglot-current-server)
          (fboundp 'eglot--server-info))
     (when-let (server
@@ -689,15 +719,16 @@ Otherwise return `buffer-file-name'."
 
 (defun file-info--show-hydra ()
   "Show info about file inside via hydra."
-  (call-interactively
-   (eval
-    `(defhydra
-       file-name--hydra-menu
-       (:hint nil :exit t)
-       ,(file-info--get-pretty-information)
-       ,@
-       (file-info--get-hydra-bindings)
-       ("q" posframe-hide-all :color blue)))))
+  (let ((handler-values (make-hash-table :test #'eq)))
+    (call-interactively
+     (eval
+      `(defhydra
+         file-name--hydra-menu
+         (:hint nil :exit t)
+         ,(file-info--get-pretty-information handler-values)
+         ,@
+         (file-info--get-hydra-bindings handler-values)
+         ("q" posframe-hide-all :color blue))))))
 
 ;;;###autoload
 (defun file-info-show ()
