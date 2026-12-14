@@ -5,7 +5,7 @@
 ;; Author: Artur Yaroshenko <artawower@protonmail.com>
 ;; URL: https://github.com/artawower/file-info.el
 ;; Package-Requires: ((emacs "28.1") (hydra "0.15.0") (browse-at-remote "0.15.0"))
-;; Version: 0.11.0
+;; Version: 0.12.0
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -32,6 +32,13 @@
 (require 'hydra)
 (require 'browse-at-remote)
 
+(defvar org-clock-heading)
+(defvar org-clock-start-time)
+(defvar org-pomodoro-state)
+(declare-function org-clocking-p "org-clock")
+(declare-function org-clock-goto "org-clock" (&optional select))
+(declare-function org-pomodoro-remaining-seconds "ext:org-pomodoro")
+
 (defvar lsp-proxy--connection)
 (declare-function lsp-proxy--connection-alivep "ext:lsp-proxy-core")
 (declare-function lsp-proxy--build-params "ext:lsp-proxy-utils")
@@ -48,6 +55,57 @@
 
 (defface file-info-bind-face '((t :foreground "#61AFEF"))
   "Face for bind value text."
+  :group 'file-info)
+
+(defcustom file-info-clock-style 'progress
+  "How to show an active Org clock or Pomodoro above the file details."
+  :type '(choice (const progress) (const compact) (const :tag "Hidden" nil))
+  :group 'file-info)
+
+(defcustom file-info-clock-show-heading t
+  "Show the current Org task and enable its shortcut in the clock header."
+  :type 'boolean
+  :group 'file-info)
+
+(defcustom file-info-clock-key "o"
+  "Key to visit the currently clocked task, or nil to disable.
+Existing file bindings take precedence."
+  :type '(choice (const :tag "Disabled" nil) string)
+  :group 'file-info)
+
+(defcustom file-info-clock-width 54
+  "Preferred width of the clock header in columns."
+  :type 'integer
+  :group 'file-info)
+
+(defcustom file-info-clock-prefix "◉ "
+  "Text before the current clock phase."
+  :type 'string
+  :group 'file-info)
+
+(defcustom file-info-clock-bar-chars '(?━ . ?─)
+  "Single-column characters for the filled and empty parts of the bar."
+  :type '(cons (character :tag "Filled") (character :tag "Empty"))
+  :group 'file-info)
+
+(defface file-info-clock-focus '((t :inherit success))
+  "Pomodoro focus label and progress."
+  :group 'file-info)
+
+(defface file-info-clock-overtime '((t :inherit warning))
+  "Pomodoro overtime label and progress."
+  :group 'file-info)
+
+(defface file-info-clock-break '((t :inherit font-lock-constant-face))
+  "Pomodoro break label and progress."
+  :group 'file-info)
+
+(defface file-info-clock-task '((t :inherit font-lock-keyword-face))
+  "Standalone Org clock label and time."
+  :group 'file-info)
+
+(defface file-info-clock-muted '((t :inherit shadow))
+  "Clock details and unfilled progress bar."
   :group 'file-info)
 
 (defcustom file-info-max-value-length 80
@@ -76,8 +134,12 @@
   :type 'integer)
 
 
+(defconst file-info--clock-handler '(file-info--org-clock)
+  "Handler form that provides the clock header and its shortcut.")
+
 (defcustom file-info-handlers
-  `((:handler (file-info--get-headline "File info") :face match)
+  `((:handler ,file-info--clock-handler :dynamic t)
+    (:handler (file-info--get-headline "File info") :face match)
     (:name
      "File name"
      :prefix (file-info--file-icon)
@@ -224,7 +286,9 @@
            :handler (when (boundp 'wakatime-ui-mode) wakatime-ui-current-session-text)
            :face font-lock-escape-face
            :bind "T"))
-  "List of handlers for file info."
+  "List of handlers for file info.
+Unnamed handlers with :dynamic t form the live header.  They return a
+string or nil and refresh once per second while the header is visible."
   :group 'file-info
   :type 'list)
 
@@ -571,60 +635,63 @@ Otherwise return `buffer-file-name'."
   "Get pretty information about file.
 When HANDLER-VALUES is a hash table, record raw handler results in it."
   (file-info--prepare-data)
-  (concat
-   "\n\n"
-   (string-join
-    (mapcar
-     (lambda (file-info-handler)
-       (let* ((name (plist-get file-info-handler :name))
-              (handler (plist-get file-info-handler :handler))
-              (face (plist-get file-info-handler :face))
-              (bind (plist-get file-info-handler :bind))
-              (cache-p (plist-get file-info-handler :cache))
-              (prefix (plist-get file-info-handler :prefix))
-              (cached-value (cdr-safe (assoc name file-info--cache)))
-              (raw-handler-value (or cached-value
-                                     (condition-case-unless-debug err
-                                         (eval handler)
-                                       (t
-                                        (message "file-info: %s handler error: %s" (or name "unknown") err)
-                                        nil))))
-              (handler-value
-               (cond
-                ((listp raw-handler-value)
-                 (file-info--align-list-of-items raw-handler-value))
-                (name
-                 (file-info--split-text-by-max-length-with-new-line
-                  raw-handler-value file-info-max-value-length))
-                (t
-                 raw-handler-value))))
+  (concat "\n" (file-info--format-handlers file-info-handlers handler-values) "\n"))
 
-         (when handler-values
-           (puthash file-info-handler raw-handler-value handler-values))
+(defun file-info--binding-label (key)
+  "Return the visible hint for KEY, if enabled."
+  (when (and key file-info-show-binding-p)
+    (format "[%s] " (propertize key 'face 'file-info-bind-face))))
 
-         (when (and (not cached-value) cache-p)
-           (add-to-list 'file-info--cache (cons name raw-handler-value)))
+(defun file-info--format-handlers (handlers &optional handler-values)
+  "Render HANDLERS and optionally save raw results in HANDLER-VALUES."
+  (mapconcat
+   (lambda (file-info-handler)
+     (let* ((name (plist-get file-info-handler :name))
+            (handler (plist-get file-info-handler :handler))
+            (face (plist-get file-info-handler :face))
+            (bind (plist-get file-info-handler :bind))
+            (cache-p (plist-get file-info-handler :cache))
+            (prefix (plist-get file-info-handler :prefix))
+            (cached-value (and name (cdr-safe (assoc name file-info--cache))))
+            (raw-handler-value (or cached-value
+                                   (condition-case-unless-debug err
+                                       (eval handler)
+                                     (t
+                                      (message "file-info: %s handler error: %s" (or name "unknown") err)
+                                      nil))))
+            (handler-value
+             (cond
+              ((listp raw-handler-value)
+               (file-info--align-list-of-items raw-handler-value))
+              (name
+               (file-info--split-text-by-max-length-with-new-line
+                raw-handler-value file-info-max-value-length))
+              (t
+               raw-handler-value))))
 
-         (when (and handler-value (not (string= handler-value "")))
-           (if name
-               (concat
-                (when (and bind file-info-show-binding-p)
-                  (format "[%s] "
-                          (propertize bind
-                                      'face
-                                      'file-info-bind-face)))
-                (propertize (file-info--set-min-text-length
-                             (concat name ": "))
-                            'face 'file-info-properties-face)
-                (when prefix
-                  (eval prefix))
-                (if face
-                    (propertize handler-value 'face face)
-                  handler-value)
-                "\n")
-             handler-value))))
-     file-info-handlers))
-   "\n"))
+       (when handler-values
+         (puthash file-info-handler raw-handler-value handler-values))
+
+       (when (and (not cached-value) cache-p)
+         (add-to-list 'file-info--cache (cons name raw-handler-value)))
+
+       (when (and handler-value (not (string= handler-value "")))
+         (if name
+             (concat
+              (file-info--binding-label bind)
+              (propertize (file-info--set-min-text-length
+                           (concat name ": "))
+                          'face 'file-info-properties-face)
+              (when prefix
+                (eval prefix))
+              (if face
+                  (propertize handler-value 'face face)
+                handler-value)
+              "\n")
+           (if (plist-get file-info-handler :dynamic)
+               (concat handler-value "\n")
+             handler-value)))))
+   handlers ""))
 
 (defun file-info--prepare-data ()
   "Prepare local buffer data with caching."
@@ -717,18 +784,194 @@ When HANDLER-VALUES is non-nil, reuse its raw results, including nil."
   (interactive)
   (file-info--approx-token-count (point-min) (point-max)))
 
+(defconst file-info--clock-min-width 32
+  "Minimum header width for the progress labels and compact bar.")
+
+(defconst file-info--clock-gap "  "
+  "Padding at the frame edges and around the compact progress bar.")
+
+(defun file-info--clock-width ()
+  "Fit the header to the frame, leaving a gap on either side."
+  (let ((available (- (frame-width) (* 2 (length file-info--clock-gap)))))
+    (max file-info--clock-min-width (min file-info-clock-width available))))
+
+(defun file-info--clock-line (left right width)
+  "Align LEFT and RIGHT at opposite ends of WIDTH columns."
+  (concat left (make-string (max 1 (- width (string-width left) (string-width right))) ?\s)
+          right))
+
+(defconst file-info--pomodoro-phases
+  '((:pomodoro    "FOCUS"       file-info-clock-focus    org-pomodoro-length)
+    (:overtime    "OVERTIME"    file-info-clock-overtime org-pomodoro-length)
+    (:short-break "SHORT BREAK" file-info-clock-break    org-pomodoro-short-break-length)
+    (:long-break  "LONG BREAK"  file-info-clock-break    org-pomodoro-long-break-length))
+  "Pomodoro states with their label, face and duration variable in minutes.")
+
+(defun file-info--pomodoro-phase ()
+  "Return the current phase description without loading org-pomodoro."
+  (when (fboundp 'org-pomodoro-remaining-seconds)
+    (assq (bound-and-true-p org-pomodoro-state) file-info--pomodoro-phases)))
+
+(defun file-info--progress-bar (elapsed target width face)
+  "Show ELAPSED out of TARGET in WIDTH columns using FACE."
+  (let ((filled (min width (floor (* width elapsed) (max 1 target)))))
+    (concat (propertize (make-string filled (car file-info-clock-bar-chars)) 'face face)
+            (propertize (make-string (- width filled) (cdr file-info-clock-bar-chars))
+                        'face 'file-info-clock-muted))))
+
+(defun file-info--clock-time (seconds &optional hours)
+  "Format SECONDS as MM:SS, adding an hour field when HOURS is non-nil."
+  (format-seconds (concat (when hours "%02h:") "%02m:%02s") seconds))
+
+(defun file-info--elapsed-time (seconds &optional hours)
+  "Label SECONDS as elapsed time, including HOURS for standalone clocks."
+  (concat (file-info--clock-time seconds hours) " elapsed"))
+
+(defun file-info--clock-details (elapsed target width)
+  "Align ELAPSED and TARGET seconds below a bar of WIDTH columns."
+  (let ((left (file-info--elapsed-time elapsed))
+        (right (concat (file-info--clock-time target) " target")))
+    (propertize (file-info--clock-line left right width) 'face 'file-info-clock-muted)))
+
+(defun file-info--pomodoro-header (phase width heading)
+  "Format Pomodoro PHASE in WIDTH columns with optional HEADING."
+  (pcase-let* ((`(,state ,label ,face ,minutes-var) phase)
+               (target (* 60 (symbol-value minutes-var)))
+               (remaining (ceiling (org-pomodoro-remaining-seconds)))
+               (overtime (eq state :overtime))
+               (seconds (max 0 (if overtime (- remaining) remaining)))
+               (elapsed (max 0 (if overtime (+ target seconds) (- target seconds))))
+               (time (file-info--clock-time seconds))
+               (title (propertize (concat file-info-clock-prefix label) 'face face))
+               (right (propertize (if overtime (concat "+" time) (concat time " left"))
+                                  'face face)))
+    (if (eq file-info-clock-style 'compact)
+        (let* ((gap file-info--clock-gap)
+               (left (concat title gap (file-info--clock-time elapsed) gap))
+               (end (concat gap right))
+               (size (max 1 (- width (string-width left) (string-width end)))))
+          (concat left (file-info--progress-bar elapsed target size face) end heading))
+      (concat (file-info--clock-line title right width) heading "\n"
+              (file-info--progress-bar elapsed target width face) "\n"
+              (file-info--clock-details elapsed target width)))))
+
+(defvar file-info--clock-key nil
+  "Key assigned to the active task in this popup.")
+
+(defun file-info--clocking-p ()
+  "Return non-nil if Org is loaded and clocking a task."
+  (and (fboundp 'org-clocking-p) (org-clocking-p)))
+
+(defun file-info--goto-clock ()
+  "Visit the active task, never a recent task after clock-out."
+  (interactive)
+  (unless (file-info--clocking-p)
+    (user-error "No active Org clock"))
+  (org-clock-goto))
+
+(defun file-info--clock-heading (width)
+  "Fit the task name and its optional shortcut in WIDTH columns."
+  (when (and file-info-clock-show-heading (bound-and-true-p org-clock-heading))
+    (let ((text (concat (file-info--binding-label file-info--clock-key)
+                        (substring-no-properties org-clock-heading))))
+      (concat "\n" (truncate-string-to-width text width nil nil "…")))))
+
+(defun file-info--org-clock ()
+  "Return the current Pomodoro or Org clock header, or nil when idle."
+  (when file-info-clock-style
+    (let* ((phase (file-info--pomodoro-phase))
+           (clocking (file-info--clocking-p))
+           (width (file-info--clock-width))
+           (heading (and clocking (file-info--clock-heading width))))
+      (cond
+       (phase (file-info--pomodoro-header phase width heading))
+       (clocking
+        (let* ((elapsed (max 0 (floor (float-time (time-since org-clock-start-time)))))
+               (title (concat file-info-clock-prefix "CLOCK"))
+               (time (file-info--elapsed-time elapsed t)))
+          (concat (propertize (file-info--clock-line title time width)
+                              'face 'file-info-clock-task)
+                  heading)))))))
+
+(defconst file-info--hydra 'file-name--hydra-menu
+  "Name of the file-info Hydra.")
+
+(defvar file-name--hydra-menu/hint)
+(defvar file-info--live-handlers nil)
+(defvar file-info--header "")
+(defvar file-info--body "")
+(defvar file-info--refresh-timer nil)
+
+(defun file-info--hint ()
+  "Return display text without interpreting file or task names as Hydra syntax."
+  (let ((text (if (string-empty-p file-info--header)
+                  file-info--body
+                (concat "\n" file-info--header file-info--body))))
+    ;; `lv-message' treats the rendered hint as a format string.
+    (if (eq hydra-hint-display-type 'lv)
+        (replace-regexp-in-string "%" "%%" text)
+      text)))
+
+(defun file-info--stop-refresh ()
+  "Detach the live header when the popup closes or becomes idle."
+  (when file-info--refresh-timer
+    (cancel-timer file-info--refresh-timer)
+    (setq file-info--refresh-timer nil))
+  (when (boundp 'org-pomodoro-tick-hook)
+    (remove-hook 'org-pomodoro-tick-hook #'file-info--refresh)
+    (remove-hook 'org-pomodoro-killed-hook #'file-info--refresh)))
+
+(defun file-info--start-refresh ()
+  "Use Pomodoro ticks when available, otherwise run a popup-local timer."
+  (unless (string-empty-p file-info--header)
+    (if (and (file-info--pomodoro-phase) (boundp 'org-pomodoro-tick-hook))
+        (progn
+          (add-hook 'org-pomodoro-tick-hook #'file-info--refresh)
+          (add-hook 'org-pomodoro-killed-hook #'file-info--refresh))
+      (setq file-info--refresh-timer (run-at-time 1 1 #'file-info--refresh)))))
+
+(defun file-info--refresh ()
+  "Refresh only the live header, keeping the file snapshot and bindings."
+  (setq file-info--header (file-info--format-handlers file-info--live-handlers))
+  (cond
+   ((string-empty-p file-info--header) (file-info--stop-refresh))
+   ;; Other live fields may outlast the Pomodoro that supplied their ticks.
+   ((not (or file-info--refresh-timer (file-info--pomodoro-phase)))
+    (file-info--stop-refresh)
+    (file-info--start-refresh)))
+  (hydra-show-hint file-name--hydra-menu/hint file-info--hydra))
+
+(defun file-info--available-clock-key (bindings)
+  "Return the clock shortcut unless disabled or taken by BINDINGS."
+  (and file-info-clock-style file-info-clock-show-heading file-info-clock-key
+       (bound-and-true-p org-clock-heading)
+       (not (assoc file-info-clock-key bindings))
+       (seq-some (lambda (h) (equal (plist-get h :handler) file-info--clock-handler))
+                 file-info--live-handlers)
+       (file-info--clocking-p)
+       file-info-clock-key))
+
 (defun file-info--show-hydra ()
-  "Show info about file inside via hydra."
-  (let ((handler-values (make-hash-table :test #'eq)))
-    (call-interactively
-     (eval
-      `(defhydra
-         file-name--hydra-menu
-         (:hint nil :exit t)
-         ,(file-info--get-pretty-information handler-values)
-         ,@
-         (file-info--get-hydra-bindings handler-values)
-         ("q" posframe-hide-all :color blue))))))
+  "Show file details and refresh the live header until Hydra exits."
+  (let* ((handler-values (make-hash-table :test #'eq))
+         (groups (seq-group-by (lambda (h) (if (plist-get h :dynamic) 'live 'static))
+                               file-info-handlers))
+         (file-info-handlers (alist-get 'static groups))
+         (body (file-info--get-pretty-information handler-values))
+         (bindings (cons '("q" nil) (file-info--get-hydra-bindings handler-values))))
+    (setq file-info--live-handlers (alist-get 'live groups)
+          file-info--body body
+          file-info--clock-key (file-info--available-clock-key bindings)
+          file-info--header (file-info--format-handlers file-info--live-handlers))
+    (when file-info--clock-key
+      (push (list file-info--clock-key 'file-info--goto-clock) bindings))
+    (let ((menu (eval `(defhydra ,file-info--hydra
+                         (:hint nil :exit t :post (file-info--stop-refresh))
+                         "\n%s(file-info--hint)"
+                         ,@bindings))))
+      (call-interactively menu)
+      (when (and hydra-curr-map (eq hydra-curr-body-fn menu))
+        (file-info--start-refresh)))))
 
 ;;;###autoload
 (defun file-info-show ()
